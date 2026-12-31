@@ -1,0 +1,104 @@
+name: Build ImmortalWrt for Ruijie RG-X30E Pro (MTK Closed-Source + NAT1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lan_ip:
+        description: '默认管理后台 LAN IP'
+        required: false
+        default: '192.168.1.1'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
+            libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python2.7 python3 python3-pip python3-ply \
+            python3-docutils qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+
+      - name: Clone hanwckf/immortalwrt-mt798x
+        run: |
+          git clone --depth=1 -b openwrt-21.02 --single-branch \
+            https://github.com/hanwckf/immortalwrt-mt798x.git openwrt
+
+      - name: Update & install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare config & custom files for RG-X30E Pro
+        working-directory: openwrt
+        env:
+          LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.1.1' }}
+        run: |
+          # 以 hanwckf 官方 MT7981 闭源驱动 defconfig 为底（含 mt_wifi 与 MediaTek HNAT）
+          cp -f defconfig/mt7981-ax3000.config .config
+
+          # 剔除其他 MT7981 机型，仅编译锐捷 RG-X30E Pro，缩短编译耗时
+          sed -i '/^CONFIG_TARGET_DEVICE_.*=y$/d' .config
+          sed -i '/^CONFIG_TARGET_DEVICE_PACKAGES_.*$/d' .config
+          cat >> .config <<'EOF'
+          CONFIG_TARGET_DEVICE_mediatek_mt7981_DEVICE_ruijie_rg-x30e-pro=y
+          CONFIG_TARGET_DEVICE_PACKAGES_mediatek_mt7981_DEVICE_ruijie_rg-x30e-pro=""
+          EOF
+
+          # 合并自定义包配置（Full Cone NAT1 + UPnP + 中文界面）
+          cat ../custom.config >> .config
+
+          # 注入首次启动脚本（自动开启 Full Cone NAT1 与时区）
+          mkdir -p files/etc/uci-defaults
+          cp -f ../files/etc/uci-defaults/99-nat1-init files/etc/uci-defaults/99-nat1-init
+          sed -i "s|__LAN_IP__|${LAN_IP}|g" files/etc/uci-defaults/99-nat1-init
+          chmod +x files/etc/uci-defaults/99-nat1-init
+
+          make defconfig
+
+          # 编译前强校验：确认目标设备与 Full Cone NAT 模块均已生效
+          grep -q '^CONFIG_TARGET_DEVICE_mediatek_mt7981_DEVICE_ruijie_rg-x30e-pro=y' .config \
+            || { echo "ERROR: 未命中 ruijie_rg-x30e-pro 目标"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_iptables-mod-fullconenat=y' .config \
+            || { echo "ERROR: iptables-mod-fullconenat 未启用"; exit 1; }
+
+      - name: Download source tarballs
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p release
+          find openwrt/bin/targets/mediatek/mt7981/ -maxdepth 1 \
+            \( -name '*x30e-pro*' -o -name 'sha256sums' \) -exec cp -v {} release/ \;
+          ls -lh release/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-ruijie-rg-x30e-pro-nat1
+          path: release/
+          retention-days: 14
